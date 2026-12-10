@@ -136,3 +136,33 @@ test('Auth, Task CRUD, Authorization isolation, and WebSocket real-time sync', a
     server.close();
   }
 });
+
+test('Serverless mode (Vercel) health, demo login, and registration', async () => {
+  const ctx = createApp({ dbPath: ':memory:', attachWs: false, serveStatic: false });
+  await new Promise((resolve) => ctx.httpServer.listen(0, '127.0.0.1', resolve));
+  const addr = ctx.httpServer.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const health = await jsonFetch(`${baseUrl}/api/health`);
+    assert.equal(health.status, 200);
+    assert.equal(health.body.realtime, 'serverless');
+
+    const demo = await jsonFetch(`${baseUrl}/api/auth/demo`, { method: 'POST' });
+    assert.equal(demo.status, 200);
+    assert.ok(demo.body.token);
+
+    const reg = await jsonFetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Ash',
+        email: 'ash@example.com',
+        password: 'password123',
+      }),
+    });
+    assert.equal(reg.status, 201);
+    assert.ok(reg.body.token);
+  } finally {
+    ctx.close();
+  }
+});

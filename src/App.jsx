@@ -64,12 +64,13 @@ export default function App() {
   const [draggedTaskId, setDraggedTaskId] = useState(null);
   const [dragOverStatus, setDragOverStatus] = useState(null);
 
-  // WebSocket live sync state
-  const [wsConnected, setWsConnected] = useState(false);
+  // Real-time sync state ('websocket' | 'serverless' | 'connecting')
+  const [syncMode, setSyncMode] = useState('connecting');
   const [tabCount, setTabCount] = useState(1);
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
   const searchInputRef = useRef(null);
+  const broadcastRef = useRef(null);
 
   const showToast = useCallback((message, tone = 'info') => {
     setToast({ message, tone });
@@ -137,23 +138,60 @@ export default function App() {
     }
   }, [user, loadTasks]);
 
-  // Real-time WebSocket connection
+  // Real-time sync: WebSockets on Node server, BroadcastChannel + polling on serverless (Vercel)
   useEffect(() => {
     if (!user) {
-      setWsConnected(false);
+      setSyncMode('connecting');
       return undefined;
     }
 
     let ws;
     let reconnectTimer;
+    let pollTimer;
     let closedByEffect = false;
+    let wsFailures = 0;
 
-    function connect() {
+    let channel = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel('taskflow_sync');
+      broadcastRef.current = channel;
+      channel.onmessage = (event) => {
+        const msg = event.data;
+        if (!msg || msg.userId !== user.id) return;
+        if (msg.type === 'task:created' && msg.task) {
+          setTasks((prev) => upsertTask(prev, msg.task));
+        } else if (msg.type === 'task:updated' && msg.task) {
+          setTasks((prev) => upsertTask(prev, msg.task));
+        } else if (msg.type === 'task:deleted' && msg.taskId) {
+          setTasks((prev) => prev.filter((t) => t.id !== msg.taskId));
+        }
+      };
+    }
+
+    function startServerlessSync() {
+      if (closedByEffect) return;
+      setSyncMode('serverless');
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(async () => {
+        if (document.visibilityState !== 'visible') return;
+        try {
+          const res = await api.tasks.list();
+          if (!closedByEffect && res.tasks) {
+            setTasks(res.tasks);
+          }
+        } catch {
+          // Ignore transient polling failures
+        }
+      }, 5000);
+    }
+
+    function connectWs() {
       if (closedByEffect) return;
       ws = new WebSocket(createWebSocketUrl());
 
       ws.onopen = () => {
-        setWsConnected(true);
+        wsFailures = 0;
+        setSyncMode('websocket');
       };
 
       ws.onmessage = (event) => {
@@ -174,9 +212,13 @@ export default function App() {
       };
 
       ws.onclose = () => {
-        setWsConnected(false);
-        if (!closedByEffect) {
-          reconnectTimer = setTimeout(connect, 2000);
+        if (closedByEffect) return;
+        wsFailures += 1;
+        if (wsFailures >= 2) {
+          startServerlessSync();
+        } else {
+          setSyncMode('connecting');
+          reconnectTimer = setTimeout(connectWs, 2000);
         }
       };
 
@@ -185,12 +227,26 @@ export default function App() {
       };
     }
 
-    connect();
+    api.health()
+      .then((health) => {
+        if (closedByEffect) return;
+        if (health?.realtime === 'serverless') {
+          startServerlessSync();
+        } else {
+          connectWs();
+        }
+      })
+      .catch(() => {
+        if (!closedByEffect) startServerlessSync();
+      });
 
     return () => {
       closedByEffect = true;
       clearTimeout(reconnectTimer);
+      clearInterval(pollTimer);
       if (ws && ws.readyState < 2) ws.close();
+      if (channel) channel.close();
+      broadcastRef.current = null;
     };
   }, [user]);
 
@@ -223,10 +279,12 @@ export default function App() {
     if (editingTask) {
       const res = await api.tasks.update(editingTask.id, payload);
       setTasks((prev) => upsertTask(prev, res.task));
+      broadcastRef.current?.postMessage({ type: 'task:updated', userId: user.id, task: res.task });
       showToast('Task updated', 'success');
     } else {
       const res = await api.tasks.create(payload);
       setTasks((prev) => upsertTask(prev, res.task));
+      broadcastRef.current?.postMessage({ type: 'task:created', userId: user.id, task: res.task });
       showToast('Task created', 'success');
     }
   }
@@ -240,6 +298,7 @@ export default function App() {
     try {
       const res = await api.tasks.update(task.id, { status: newStatus });
       setTasks((prev) => upsertTask(prev, res.task));
+      broadcastRef.current?.postMessage({ type: 'task:updated', userId: user.id, task: res.task });
       showToast(`Moved to ${STATUS_META[newStatus].label}`, 'info');
     } catch (err) {
       setTasks((prev) => upsertTask(prev, task));
@@ -251,6 +310,7 @@ export default function App() {
     setTasks((prev) => prev.filter((t) => t.id !== task.id));
     try {
       await api.tasks.remove(task.id);
+      broadcastRef.current?.postMessage({ type: 'task:deleted', userId: user.id, taskId: task.id });
       showToast('Task deleted', 'info');
     } catch (err) {
       setTasks((prev) => upsertTask(prev, task));
@@ -548,17 +608,19 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2 sm:gap-3">
-              {/* Live WebSocket pill */}
+              {/* Live Sync pill */}
               <div
                 title={
-                  wsConnected
+                  syncMode === 'websocket'
                     ? `Real-time WebSocket connected (${tabCount} active tab${
                         tabCount > 1 ? 's' : ''
                       })`
-                    : 'Reconnecting to live sync...'
+                    : syncMode === 'serverless'
+                    ? 'Auto-Sync active (cross-tab & periodic refresh)'
+                    : 'Connecting to live sync...'
                 }
                 className={`inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium border shrink-0 ${
-                  wsConnected
+                  syncMode !== 'connecting'
                     ? darkMode
                       ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
                       : 'bg-emerald-50 border-emerald-200 text-emerald-700'
@@ -567,7 +629,7 @@ export default function App() {
                     : 'bg-amber-50 border-amber-200 text-amber-700'
                 }`}
               >
-                {wsConnected ? (
+                {syncMode !== 'connecting' ? (
                   <>
                     <span className="relative flex h-2 w-2">
                       <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
@@ -576,7 +638,9 @@ export default function App() {
                     <Wifi className="w-3.5 h-3.5 hidden sm:block" />
                     <span className="sm:hidden">Live</span>
                     <span className="hidden sm:inline">
-                      Live Sync{tabCount > 1 ? ` · ${tabCount} tabs` : ''}
+                      {syncMode === 'websocket'
+                        ? `Live Sync${tabCount > 1 ? ` · ${tabCount} tabs` : ''}`
+                        : 'Auto-Sync'}
                     </span>
                   </>
                 ) : (

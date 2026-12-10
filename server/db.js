@@ -1,12 +1,20 @@
 import { DatabaseSync } from 'node:sqlite';
+import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+
+export function getDefaultDbPath() {
+  if (process.env.VERCEL) {
+    return path.join(os.tmpdir(), 'taskflow.db');
+  }
+  return path.resolve(process.cwd(), 'data', 'taskflow.db');
+}
 
 /**
  * Open or initialize the SQLite database using Node's built-in node:sqlite.
  * Uses ":memory:" when dbPath is ":memory:", otherwise ensures parent dir exists.
  */
-export function createDatabase(dbPath = path.resolve(process.cwd(), 'data', 'taskflow.db')) {
+export function createDatabase(dbPath = getDefaultDbPath()) {
   if (dbPath !== ':memory:') {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }

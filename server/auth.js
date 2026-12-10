@@ -48,6 +48,13 @@ export function createAuthMiddleware(db) {
   const findUserStmt = db.prepare(
     'SELECT id, name, email, role, avatar_color, created_at FROM users WHERE id = ?'
   );
+  const findUserByEmailStmt = db.prepare(
+    'SELECT id, name, email, role, avatar_color, created_at FROM users WHERE lower(email) = lower(?)'
+  );
+  const rehydrateUserStmt = db.prepare(`
+    INSERT OR IGNORE INTO users (id, name, email, password_hash, role, avatar_color)
+    VALUES (?, ?, ?, '!serverless-jwt-session', ?, '#6366f1')
+  `);
 
   return function requireAuth(req, res, next) {
     const token = extractTokenFromRequest(req);
@@ -57,7 +64,22 @@ export function createAuthMiddleware(db) {
 
     try {
       const payload = verifyAuthToken(token);
-      const user = findUserStmt.get(Number(payload.sub));
+      let user = findUserStmt.get(Number(payload.sub));
+
+      // On ephemeral serverless instances (e.g. Vercel /tmp), re-hydrate the
+      // verified JWT user record if a cold start created a fresh database file.
+      if (!user && process.env.VERCEL && payload.email && payload.name) {
+        rehydrateUserStmt.run(
+          Number(payload.sub),
+          String(payload.name),
+          String(payload.email),
+          String(payload.role || 'user')
+        );
+        user =
+          findUserStmt.get(Number(payload.sub)) ||
+          findUserByEmailStmt.get(String(payload.email));
+      }
+
       if (!user) {
         return res.status(401).json({ error: 'Session is no longer valid' });
       }
